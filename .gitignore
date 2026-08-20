@@ -23,3 +23,10 @@
 hs_err_pid*
 replay_pid*
 /server-web/target/
+
+# Disney mail analyzer (diagnóstico)
+tools/disney-mail-analyzer/.env
+tools/disney-mail-analyzer/output/
+tools/disney-mail-analyzer/cache/
+tools/disney-mail-analyzer/**/*.sqlite
+tools/disney-mail-analyzer/**/*.eml

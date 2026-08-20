@@ -1,0 +1,474 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DisneyMailAnalyzer;
+
+final class AnalysisPipeline
+{
+    private Config $config;
+    private Logger $logger;
+
+    public function __construct(Config $config, Logger $logger)
+    {
+        $this->config = $config;
+        $this->logger = $logger;
+    }
+
+    /** @return array<string,mixed> */
+    public function run(): array
+    {
+        $started = microtime(true);
+        $this->config->ensureDirectories();
+
+        $imap = new ImapReader($this->logger);
+        $headersParser = new HeaderParser();
+        $mimeParser = new MimeParser($this->logger);
+        $htmlAnalyzer = new HtmlAnalyzer();
+        $urlAnalyzer = new UrlAnalyzer();
+        $otpExtractor = new OtpExtractor();
+        $detector = new DisneyDetector();
+        $features = new FeatureExtractor();
+        $fingerprints = new FingerprintGenerator();
+        $cache = new CacheManager($this->config->cacheDir, $this->config->cacheEnabled);
+        $store = new SqliteStore($this->config->sqlitePath);
+
+        if ($this->config->forceFull) {
+            $cache->clear();
+            $this->logger->info('Modo --full: caché limpiada');
+        }
+
+        $accountStatus = [];
+        $messages = [];
+
+        if ($this->config->accounts === []) {
+            $this->logger->error('No hay cuentas IMAP configuradas (IMAP1_*/IMAP2_*)');
+        }
+
+        foreach ($this->config->accounts as $account) {
+            $status = [
+                'ok' => false,
+                'error' => null,
+                'candidates' => 0,
+                'disney' => 0,
+            ];
+            try {
+                $inbox = $imap->connect($account);
+                if ($inbox === false) {
+                    $status['error'] = 'conexión fallida';
+                    $accountStatus[$account['id']] = $status;
+                    continue;
+                }
+
+                $msgNos = $imap->searchDisneyCandidates(
+                    $inbox,
+                    $this->config->daysBack,
+                    $this->config->maxMessagesPerAccount
+                );
+                $status['candidates'] = count($msgNos);
+                $this->logger->info("{$account['id']}: {$status['candidates']} candidatos IMAP");
+
+                $known = $this->config->forceFull ? [] : array_fill_keys($store->knownUids($account['id']), true);
+                $processed = 0;
+
+                foreach (array_chunk($msgNos, $this->config->batchSize) as $batch) {
+                    foreach ($batch as $msgNo) {
+                        try {
+                            $meta = $imap->fetchMessageMeta($inbox, $msgNo, $account['id'], $account['folder']);
+                            if ($meta === null) {
+                                continue;
+                            }
+
+                            $cacheKey = $cache->key(
+                                $account['id'],
+                                (int) $meta['uid'],
+                                (int) $meta['size'],
+                                (string) ($meta['date'] ?? '')
+                            );
+
+                            $cached = (!$this->config->forceFull) ? $cache->get($cacheKey) : null;
+                            if ($cached !== null) {
+                                $messages[] = $cached;
+                                $status['disney']++;
+                                $processed++;
+                                continue;
+                            }
+
+                            // Skip already in sqlite only if incremental and we still want recluster - still need payload
+                            // So we always rebuild from cache or fetch; sqlite known just informational
+
+                            $parsedHeaders = $headersParser->parse((string) $meta['header_raw']);
+                            $mime = $mimeParser->parse($inbox, $msgNo, $meta['structure'], $imap);
+                            $html = (string) ($mime['html'] ?? '');
+                            $text = (string) ($mime['text_plain'] ?? '');
+                            if ($text === '' && $html !== '') {
+                                $text = $htmlAnalyzer->htmlToText($html);
+                            }
+
+                            $htmlAnalysis = $htmlAnalyzer->analyze($html);
+                            $urls = $urlAnalyzer->extractAll($html, $text, $htmlAnalysis['assets'] ?? [], (string) $meta['header_raw']);
+                            $otp = $otpExtractor->extract($text, $html);
+
+                            $message = array_merge($meta, [
+                                'headers' => $parsedHeaders['headers'],
+                                'all_headers' => $parsedHeaders['all_headers'],
+                                'mime' => $mime,
+                                'html' => $html,
+                                'text_plain' => $text,
+                                'html_analysis' => $htmlAnalysis,
+                                'urls' => $urls,
+                                'otp' => $otp['otp'],
+                                'otp_masked' => $otp['otp_masked'],
+                                'otp_context' => $otp['otp_context'],
+                                'src_value' => $otp['src_value'],
+                                'template_ids' => $otp['template_ids'],
+                            ]);
+                            unset($message['structure']);
+
+                            $det = $detector->detect($message);
+                            $message['detection'] = $det;
+                            if (!$det['is_disney']) {
+                                continue;
+                            }
+
+                            // Quick known-sender boost already in detector; also accept known From even without body yet
+                            $message['features'] = $features->extract($message);
+                            $message['fingerprints'] = $fingerprints->generate($message['features'], $message);
+                            $message['normalized'] = [
+                                'subject' => (new Normalizer())->normalizeText((string) $message['subject']),
+                                'text' => (new Normalizer())->normalizeText($text),
+                                'html' => (new Normalizer())->normalizeText(mb_substr($html, 0, 5000)),
+                            ];
+
+                            if ($this->config->saveRaw) {
+                                $raw = $imap->fetchRawEml($inbox, $msgNo);
+                                $rawPath = $this->config->outputDir . '/raw/' . $account['id'] . '_UID_' . $meta['uid'] . '.eml';
+                                file_put_contents($rawPath, $raw);
+                                $message['raw_saved'] = basename($rawPath);
+                            }
+
+                            $cache->put($cacheKey, $this->cacheable($message));
+                            $store->upsertMessage($message);
+                            $messages[] = $message;
+                            $status['disney']++;
+                            $processed++;
+                        } catch (\Throwable $e) {
+                            $this->logger->error("Error procesando {$account['id']} msg={$msgNo}: " . $e->getMessage());
+                        }
+                    }
+                }
+
+                $imap->close($inbox);
+                $status['ok'] = true;
+                $this->logger->info("{$account['id']}: disney={$status['disney']} processed_batch={$processed}");
+            } catch (\Throwable $e) {
+                $status['error'] = $e->getMessage();
+                $this->logger->error("Cuenta {$account['id']} falló: " . $e->getMessage());
+            }
+            $accountStatus[$account['id']] = $status;
+        }
+
+        // Ensure imap1/imap2 keys exist for report
+        foreach (['imap1', 'imap2'] as $id) {
+            if (!isset($accountStatus[$id])) {
+                $accountStatus[$id] = [
+                    'ok' => false,
+                    'error' => 'no configurada',
+                    'candidates' => 0,
+                    'disney' => 0,
+                ];
+            }
+        }
+
+        $this->logger->info('Clustering ' . count($messages) . ' mensajes…');
+        $clusterAnalyzer = new ClusterAnalyzer();
+        $cluster = $clusterAnalyzer->analyze($messages);
+
+        // Attach cluster ids + examples
+        foreach ($cluster['clusters'] as &$c) {
+            $c['examples'] = [];
+            $c['top_features'] = [];
+            foreach (array_slice($c['indices'], 0, 5) as $idx) {
+                if (!isset($messages[$idx])) {
+                    continue;
+                }
+                $messages[$idx]['cluster_id'] = $c['id'];
+            }
+            $medoid = $c['medoid_index'] ?? ($c['indices'][0] ?? null);
+            $exampleIdxs = $medoid !== null
+                ? array_values(array_unique(array_merge([$medoid], $c['indices'])))
+                : $c['indices'];
+            foreach (array_slice($exampleIdxs, 0, 5) as $idx) {
+                if (!isset($messages[$idx])) {
+                    continue;
+                }
+                $m = $messages[$idx];
+                $c['examples'][] = PrivacyMasker::maskMessageSummary([
+                    'account_id' => $m['account_id'],
+                    'uid' => $m['uid'],
+                    'date' => $m['date'] ?? '',
+                    'subject' => $m['subject'] ?? '',
+                    'otp' => $m['otp'] ?? null,
+                    'otp_masked' => $m['otp_masked'] ?? '',
+                    'src_value' => $m['src_value'] ?? '',
+                    'from' => $m['from'] ?? '',
+                ], $this->config->debugFullValues);
+            }
+        }
+        unset($c);
+
+        $disc = (new DiscriminativeAnalyzer())->analyze($messages, $cluster);
+
+        // Top features per cluster from discriminative modes
+        foreach ($cluster['clusters'] as &$c) {
+            $tops = [];
+            foreach (array_slice($disc['features'] ?? [], 0, 30) as $feat) {
+                $mode = $feat['modes_by_cluster'][$c['id']]['value'] ?? null;
+                if ($mode === null) {
+                    continue;
+                }
+                if (($feat['discriminative_score'] ?? 0) < 40) {
+                    continue;
+                }
+                $tops[] = [
+                    'field' => $feat['field'],
+                    'value' => $mode,
+                    'score' => $feat['discriminative_score'],
+                ];
+            }
+            $c['top_features'] = array_slice($tops, 0, 10);
+        }
+        unset($c);
+
+        $timeline = (new TimelineAnalyzer())->analyze($messages, $cluster);
+        $confounders = (new ConfounderAnalyzer())->analyze($messages, $cluster, $disc);
+
+        $labels = [];
+        if ($this->config->withLabels && is_file($this->config->labelsPath)) {
+            $raw = json_decode((string) file_get_contents($this->config->labelsPath), true);
+            if (is_array($raw)) {
+                $labels = $raw;
+            }
+        }
+        $labelResult = (new LabelAnalyzer())->analyze($labels, $messages, $disc);
+
+        $store->replaceClusters($cluster['clusters']);
+
+        $totals = [
+            'disney' => count($messages),
+            'imap1' => $accountStatus['imap1']['disney'] ?? 0,
+            'imap2' => $accountStatus['imap2']['disney'] ?? 0,
+        ];
+
+        $simple = $this->buildSimpleConclusion($totals, $cluster, $disc, $timeline, $confounders, $labelResult);
+        $aiInput = $this->buildAiInput($totals, $cluster, $disc, $timeline, $confounders, $messages);
+        $aiConclusion = $this->buildAiConclusion($simple, $cluster, $disc, $timeline, $confounders);
+
+        $elapsed = round(microtime(true) - $started, 2);
+        $this->logger->info("Análisis completado en {$elapsed}s — disney=" . $totals['disney']);
+
+        return [
+            'account_status' => $accountStatus,
+            'totals' => $totals,
+            'cluster' => $cluster,
+            'discriminative' => $disc,
+            'timeline' => $timeline,
+            'confounders' => $confounders,
+            'labels' => $labelResult,
+            'simple_conclusion' => $simple,
+            'ai_input' => $aiInput,
+            'ai_conclusion' => $aiConclusion,
+            'messages' => $messages,
+            'elapsed_seconds' => $elapsed,
+            'config' => [
+                'days_back' => $this->config->daysBack,
+                'max_per_account' => $this->config->maxMessagesPerAccount,
+                'save_raw' => $this->config->saveRaw,
+                'debug_full_values' => $this->config->debugFullValues,
+            ],
+        ];
+    }
+
+    /** @param array<string,mixed> $message @return array<string,mixed> */
+    private function cacheable(array $message): array
+    {
+        $copy = $message;
+        unset($copy['raw_eml']);
+        // Keep html for re-analysis quality but cap
+        if (isset($copy['html']) && strlen((string) $copy['html']) > 200000) {
+            $copy['html'] = mb_substr((string) $copy['html'], 0, 200000);
+        }
+        return $copy;
+    }
+
+    private function buildSimpleConclusion(
+        array $totals,
+        array $cluster,
+        array $disc,
+        array $timeline,
+        array $confounders,
+        array $labels
+    ): string {
+        $n = (int) ($totals['disney'] ?? 0);
+        if ($n === 0) {
+            return "No se encontraron correos Disney/MyDisney en el rango analizado en las cuentas IMAP disponibles. No hay evidencia para separar familias de OTP.";
+        }
+
+        $clusters = $cluster['clusters'] ?? [];
+        $main = array_values(array_filter($clusters, static fn ($c) => ($c['percentage'] ?? 0) >= 10));
+        $lines = [];
+        $lines[] = "Analicé {$n} correos Disney de 2 IMAP (imap1={$totals['imap1']}, imap2={$totals['imap2']}).";
+
+        if (count($main) >= 2) {
+            $a = $main[0];
+            $b = $main[1];
+            $cov = round((($a['count'] + $b['count']) * 100) / max(1, $n), 1);
+            $lines[] = "Encontré " . count($main) . " familias grandes:";
+            $lines[] = "A: {$a['count']}  B: {$b['count']}  (cobertura combinada ~{$cov}%).";
+            $cands = array_slice($disc['candidates'] ?? [], 0, 3);
+            if ($cands !== []) {
+                $lines[] = 'Principales diferencias candidatas:';
+                foreach ($cands as $c) {
+                    $lines[] = '- ' . $c['field'] . ' (score ' . $c['discriminative_score'] . ', class ' . $c['classification'] . ')';
+                }
+            } else {
+                $lines[] = 'No hay features con score alto suficiente para clasificar de forma fiable.';
+            }
+        } elseif (count($clusters) === 1) {
+            $lines[] = 'El ' . ($clusters[0]['percentage'] ?? 0) . '% de los mensajes comparte una misma familia estructural dominante.';
+            $lines[] = 'No se encontraron grupos grandes técnicamente distintos.';
+            $lines[] = 'Conclusión: no hay evidencia actual de un campo fiable que identifique el propósito del OTP.';
+        } else {
+            $lines[] = 'Se detectaron ' . count($clusters) . ' clusters, pero sin dos familias grandes claras coexistiendo.';
+        }
+
+        if (!empty($timeline['warnings'])) {
+            $lines[] = '';
+            $lines[] = 'Advertencia temporal:';
+            foreach ($timeline['warnings'] as $w) {
+                $lines[] = $w;
+            }
+            $lines[] = 'Por lo tanto, NO se puede afirmar todavía que las familias sean login vs cambio/restablecimiento de contraseña.';
+        }
+
+        if (!empty($confounders['warnings'])) {
+            $lines[] = '';
+            foreach (array_slice($confounders['warnings'], 0, 5) as $w) {
+                $lines[] = $w;
+            }
+        }
+
+        $strong = array_values(array_filter($disc['candidates'] ?? [], static fn ($c) => ($c['classification'] ?? '') === 'STRONG_CLASSIFIER'));
+        $temporalIssue = !empty($timeline['warnings']) || !empty($confounders['confounders']);
+
+        $lines[] = '';
+        if ($strong !== [] && !$temporalIssue && count($main) >= 2) {
+            $lines[] = 'Existe evidencia FUERTE de al menos dos variantes técnicas distintas de correo Disney.';
+            $lines[] = 'NO se etiquetan automáticamente como login/password_reset: hace falta etiquetar ejemplos conocidos.';
+        } elseif (count($main) >= 2 && $temporalIssue) {
+            $lines[] = 'Hay familias grandes, pero la separación podría explicarse por plantilla/fecha/cuenta/locale (confounders).';
+            $lines[] = 'No hay evidencia suficiente aún para afirmar login vs password reset.';
+        } else {
+            $lines[] = 'No hay evidencia suficiente para afirmar que existan flujos OTP distintos separables de forma automática.';
+        }
+
+        $lines[] = '';
+        $lines[] = 'Próxima prueba recomendada:';
+        $lines[] = '1) provocar un inicio de sesión Disney y ejecutar el analizador;';
+        $lines[] = '2) provocar un cambio/restablecimiento de contraseña y volver a ejecutar;';
+        $lines[] = '3) etiquetar ambos UIDs en labels.json y correr php analyze.php --labels.';
+
+        if (!empty($labels['enabled'])) {
+            $lines[] = '';
+            $lines[] = 'Labels: strength=' . ($labels['strength'] ?? 'n/a')
+                . ' labeled=' . ($labels['labeled_count'] ?? 0)
+                . (!empty($labels['best']) ? ' best=' . $labels['best']['field'] . ' acc=' . $labels['best']['accuracy'] : '');
+        }
+
+        return implode("\n", $lines);
+    }
+
+    private function buildAiInput(array $totals, array $cluster, array $disc, array $timeline, array $confounders, array $messages): array
+    {
+        $examples = [];
+        foreach (array_slice($cluster['clusters'] ?? [], 0, 4) as $c) {
+            foreach (array_slice($c['examples'] ?? [], 0, 2) as $ex) {
+                $examples[] = [
+                    'cluster' => $c['id'],
+                    'account_id' => $ex['account_id'] ?? null,
+                    'subject' => $ex['subject'] ?? null,
+                    'src_value' => $ex['src_value'] ?? null,
+                    'from_masked' => $ex['from'] ?? null,
+                ];
+            }
+        }
+
+        return [
+            'totals' => $totals,
+            'cluster_counts' => array_map(static fn ($c) => [
+                'id' => $c['id'],
+                'count' => $c['count'],
+                'percentage' => $c['percentage'],
+                'internal_similarity' => $c['internal_similarity'],
+                'separation' => $c['separation'],
+                'nearest' => $c['nearest_cluster'],
+            ], $cluster['clusters'] ?? []),
+            'exact_groups' => $cluster['exact_groups'] ?? [],
+            'candidates' => array_map(static fn ($c) => [
+                'field' => $c['field'],
+                'score' => $c['discriminative_score'],
+                'classification' => $c['classification'],
+                'coverage' => $c['coverage'],
+                'modes' => $c['modes_by_cluster'],
+            ], $disc['candidates'] ?? []),
+            'top_features' => array_slice(array_map(static fn ($f) => [
+                'field' => $f['field'],
+                'score' => $f['discriminative_score'],
+                'classification' => $f['classification'],
+                'coverage' => $f['coverage'],
+                'uniqueness_ratio' => $f['uniqueness_ratio'],
+            ], $disc['features'] ?? []), 0, 40),
+            'timeline' => $timeline,
+            'confounders' => $confounders,
+            'examples_anonymized' => $examples,
+            'from_domains' => $this->freqMap($messages, static fn ($m) => $m['features']['from_domain'] ?? ''),
+            'src_values' => $this->freqMap($messages, static fn ($m) => $m['src_value'] ?? ''),
+            'subjects_normalized' => $this->freqMap($messages, static fn ($m) => $m['features']['subject_normalized'] ?? ''),
+        ];
+    }
+
+    private function buildAiConclusion(string $simple, array $cluster, array $disc, array $timeline, array $confounders): string
+    {
+        $parts = [];
+        $parts[] = "Interpretación asistida (no sustituye métricas):\n";
+        $parts[] = $simple;
+        $parts[] = "\n---\n";
+        $parts[] = 'Clusters detectados: ' . count($cluster['clusters'] ?? []);
+        $parts[] = 'Candidatos strong/potential: ' . count($disc['candidates'] ?? []);
+        if (!empty($timeline['warnings'])) {
+            $parts[] = 'Las diferencias temporales sugieren posible cambio de plantilla.';
+        }
+        if (!empty($confounders['confounders'])) {
+            $parts[] = 'Hay confounders detectados; priorizar experimentos controlados con etiquetas manuales.';
+        }
+        $parts[] = "\nQué probar manualmente:";
+        $parts[] = '- Features con classification=STRONG_CLASSIFIER y sin correlación temporal/account/locale.';
+        $parts[] = '- SRC / X-Template-* / parámetros URL flow|campaign|template si aparecen con score alto.';
+        return implode("\n", $parts) . "\n";
+    }
+
+    /** @param list<array<string,mixed>> $messages */
+    private function freqMap(array $messages, callable $fn): array
+    {
+        $map = [];
+        foreach ($messages as $m) {
+            $v = (string) $fn($m);
+            if ($v === '') {
+                continue;
+            }
+            $map[$v] = ($map[$v] ?? 0) + 1;
+        }
+        arsort($map);
+        return array_slice($map, 0, 30, true);
+    }
+}

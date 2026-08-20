@@ -1,0 +1,8 @@
+.env
+output/
+cache/
+*.sqlite
+*.eml
+composer.lock
+vendor/
+labels.local.json
