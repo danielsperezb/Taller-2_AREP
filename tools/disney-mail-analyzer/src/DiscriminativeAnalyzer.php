@@ -204,6 +204,8 @@ final class DiscriminativeAnalyzer
         $out['message_id_domain'] = (string) ($f['message_id_domain'] ?? '');
         $out['subject_normalized'] = (string) ($f['subject_normalized'] ?? '');
         $out['src_value'] = (string) ($f['src_value'] ?? '');
+        $out['src_template'] = (string) ($f['src_template'] ?? '');
+        $out['src_locale'] = (string) ($f['src_locale'] ?? '');
         $out['language'] = (string) ($f['language'] ?? '');
         $out['html_structure_fingerprint'] = (string) ($msg['fingerprints']['html_structure_fingerprint'] ?? '');
         $out['text_template_fingerprint'] = (string) ($msg['fingerprints']['text_template_fingerprint'] ?? '');

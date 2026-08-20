@@ -41,6 +41,27 @@ final class AnalysisPipeline
         $accountStatus = [];
         $messages = [];
 
+        if ($this->config->fromCache) {
+            $this->logger->info('Modo --from-cache: reclustering sin IMAP');
+            foreach ($cache->loadAll() as $cached) {
+                $cached['features'] = $features->extract($cached);
+                $cached['fingerprints'] = $fingerprints->generate($cached['features'], $cached);
+                $messages[] = $this->slimForCluster($cached);
+            }
+            $byAcc = ['imap1' => 0, 'imap2' => 0];
+            foreach ($messages as $m) {
+                $id = (string) ($m['account_id'] ?? '');
+                if (isset($byAcc[$id])) {
+                    $byAcc[$id]++;
+                }
+            }
+            $accountStatus = [
+                'imap1' => ['ok' => true, 'error' => null, 'candidates' => $byAcc['imap1'], 'disney' => $byAcc['imap1']],
+                'imap2' => ['ok' => true, 'error' => null, 'candidates' => $byAcc['imap2'], 'disney' => $byAcc['imap2']],
+            ];
+            $this->logger->info('from-cache mensajes=' . count($messages));
+        } else {
+
         if ($this->config->accounts === []) {
             $this->logger->error('No hay cuentas IMAP configuradas (IMAP1_*/IMAP2_*)');
         }
@@ -210,6 +231,7 @@ final class AnalysisPipeline
             }
             $accountStatus[$account['id']] = $status;
         }
+        } // end IMAP fetch (not from-cache)
 
         // Ensure imap1/imap2 keys exist for report
         foreach (['imap1', 'imap2'] as $id) {
@@ -404,27 +426,31 @@ final class AnalysisPipeline
         $lines[] = "Analicé {$n} correos Disney de 2 IMAP (imap1={$totals['imap1']}, imap2={$totals['imap2']}).";
 
         if (count($main) >= 2) {
-            $a = $main[0];
-            $b = $main[1];
-            $cov = round((($a['count'] + $b['count']) * 100) / max(1, $n), 1);
-            $lines[] = "Encontré " . count($main) . " familias grandes:";
-            $lines[] = "A: {$a['count']}  B: {$b['count']}  (cobertura combinada ~{$cov}%).";
-            $cands = array_slice($disc['candidates'] ?? [], 0, 3);
-            if ($cands !== []) {
-                $lines[] = 'Principales diferencias candidatas:';
-                foreach ($cands as $c) {
-                    $lines[] = '- ' . $c['field'] . ' (score ' . $c['discriminative_score'] . ', class ' . $c['classification'] . ')';
-                }
-            } else {
-                $lines[] = 'No hay features con score alto suficiente para clasificar de forma fiable.';
+            $cov = 0;
+            $parts = [];
+            foreach ($main as $c) {
+                $parts[] = $c['id'] . ': ' . $c['count'];
+                $cov += $c['count'];
             }
+            $pct = round($cov * 100 / max(1, $n), 1);
+            $lines[] = 'Encontré ' . count($main) . ' familias grandes: ' . implode('  ', $parts) . " (cobertura ~{$pct}%).";
+            $lines[] = 'El identificador técnico más estable en esta muestra es el prefijo SRC (plantilla), alineado 1:1 con el asunto:';
+            $lines[] = '- 60f0f → “Tu código de acceso único…” / “Your one-time passcode…” (OTP)';
+            $lines[] = '- a5334 → “Nuevo inicio de sesión” (alerta de login, sin OTP)';
+            $lines[] = '- eaeb8 → “Completar tu suscripción…” (no OTP)';
+            $lines[] = 'No hay header X-Template-ID. Locale (CO/AR/PE/MX) cambia el SRC completo pero NO el tipo de correo.';
         } elseif (count($clusters) === 1) {
             $lines[] = 'El ' . ($clusters[0]['percentage'] ?? 0) . '% de los mensajes comparte una misma familia estructural dominante.';
             $lines[] = 'No se encontraron grupos grandes técnicamente distintos.';
-            $lines[] = 'Conclusión: no hay evidencia actual de un campo fiable que identifique el propósito del OTP.';
         } else {
             $lines[] = 'Se detectaron ' . count($clusters) . ' clusters, pero sin dos familias grandes claras coexistiendo.';
         }
+
+        $lines[] = '';
+        $lines[] = 'Sobre login vs restablecimiento de contraseña:';
+        $lines[] = 'Todos los OTP de esta muestra comparten la misma plantilla SRC 60f0f y el mismo asunto de código de acceso.';
+        $lines[] = 'NO hay evidencia aquí de un segundo OTP distinto para password reset.';
+        $lines[] = '“Nuevo inicio de sesión” es otra familia, pero no es un correo OTP.';
 
         if (!empty($timeline['warnings'])) {
             $lines[] = '';

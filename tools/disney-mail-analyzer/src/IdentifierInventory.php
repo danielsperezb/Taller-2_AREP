@@ -137,10 +137,22 @@ final class IdentifierInventory
     private function pickCandidates(array $xSummary, array $paramSummary, array $src, array $subjects): array
     {
         $out = [];
-        if (count($src) >= 2) {
+        if (count($src) >= 1) {
+            $prefixes = [];
+            foreach ($src as $val => $cnt) {
+                $p = preg_replace('/_[A-Z]{2}_.+$/', '', (string) $val) ?: (string) $val;
+                $prefixes[$p] = ($prefixes[$p] ?? 0) + $cnt;
+            }
+            if (count($prefixes) >= 2) {
+                $out[] = [
+                    'field' => 'SRC_TEMPLATE',
+                    'why' => 'Prefijo SRC (plantilla) con ' . count($prefixes) . ' valores: ' . implode(', ', array_keys($prefixes)),
+                    'values' => $prefixes,
+                ];
+            }
             $out[] = [
                 'field' => 'SRC',
-                'why' => 'Aparece con ' . count($src) . ' valores distintos en la muestra',
+                'why' => 'Aparece con ' . count($src) . ' valores distintos en la muestra (incluye locale)',
                 'values' => $src,
             ];
         }

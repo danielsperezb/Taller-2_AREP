@@ -19,7 +19,13 @@ final class FingerprintGenerator
         $urlFp = $this->hash(implode('|', $features['url_structures'] ?? []) . '#' . implode('|', $features['url_param_names'] ?? []) . '#' . json_encode($features['url_param_categorical'] ?? []));
         $mimeFp = $this->hash(($features['mime_tree'] ?? '') . '#' . ($features['part_count'] ?? 0) . '#' . implode(',', $features['encodings'] ?? []) . '#' . implode(',', $features['boundaries_norm'] ?? []));
 
-        $combined = $this->hash($headerFp . $htmlFp . $textFp . $urlFp . $mimeFp . '#' . ($features['src_value'] ?? '') . '#' . json_encode($features['special_headers'] ?? []));
+        $combined = $this->hash(
+            ($features['subject_normalized'] ?? '') . '#'
+            . ($features['src_template'] ?? '') . '#'
+            . $htmlFp . '#'
+            . $textFp . '#'
+            . $mimeFp
+        );
 
         return [
             'header_fingerprint' => $headerFp,

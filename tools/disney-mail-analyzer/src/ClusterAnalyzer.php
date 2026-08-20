@@ -195,7 +195,8 @@ final class ClusterAnalyzer
         $items[] = 'hdr:' . ($fp['header_fingerprint'] ?? '');
         $items[] = 'from:' . ($f['from_domain'] ?? '');
         $items[] = 'subj:' . ($f['subject_normalized'] ?? '');
-        $items[] = 'src:' . ($f['src_value'] ?? '');
+        $items[] = 'src_template:' . ($f['src_template'] ?? '');
+        $items[] = 'src_locale:' . ($f['src_locale'] ?? '');
         $items[] = 'lang:' . ($f['language'] ?? '');
         $items[] = 'ct:' . ($f['content_type_structure'] ?? '');
         foreach (($f['x_header_names'] ?? []) as $xn) {

@@ -27,6 +27,8 @@ function disney_parse_cli(array $argv): array
     foreach (array_slice($argv, 1) as $arg) {
         if ($arg === '--full') {
             $out['full'] = true;
+        } elseif ($arg === '--from-cache') {
+            $out['from-cache'] = true;
         } elseif ($arg === '--labels') {
             $out['labels'] = true;
         } elseif ($arg === '--save-raw') {

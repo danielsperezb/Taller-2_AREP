@@ -76,8 +76,16 @@ final class FeatureExtractor
 
         $locale = null;
         $src = $message['src_value'] ?? null;
-        if (is_string($src) && preg_match('/_([A-Z]{2})_([A-Z]{2}(?:-\d+)?)$/', $src, $m)) {
+        $srcTemplate = null;
+        $srcLocale = null;
+        if (is_string($src) && preg_match('/^([A-Za-z0-9]+)_([A-Z]{2})_([A-Z]{2}(?:-\d+)?)$/', $src, $m)) {
+            $srcTemplate = $m[1];
+            $srcLocale = $m[2] . '_' . $m[3];
+            $locale = ['region' => $m[2], 'lang' => $m[3]];
+        } elseif (is_string($src) && preg_match('/_([A-Z]{2})_([A-Z]{2}(?:-\d+)?)$/', $src, $m)) {
             $locale = ['region' => $m[1], 'lang' => $m[2]];
+            $srcLocale = $m[1] . '_' . $m[2];
+            $srcTemplate = preg_replace('/_[A-Z]{2}_[A-Z]{2}(?:-\d+)?$/', '', $src);
         }
 
         $specialHeaders = [];
@@ -131,6 +139,8 @@ final class FeatureExtractor
             'url_structures' => array_values(array_unique($urlStructures)),
             'subject_normalized' => $subjectNorm,
             'src_value' => $src,
+            'src_template' => $srcTemplate,
+            'src_locale' => $srcLocale,
             'locale' => $locale,
             'language' => $language,
             'otp_context_normalized' => $otpContextNorm,

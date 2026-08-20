@@ -46,10 +46,16 @@ final class DisneyDetector
         $score = 0;
 
         $headers = $message['headers'] ?? [];
-        $from = strtolower((string) ($headers['From'] ?? $message['from'] ?? ''));
-        $returnPath = strtolower((string) ($headers['Return-Path'] ?? ''));
-        $replyTo = strtolower((string) ($headers['Reply-To'] ?? ''));
-        $subject = strtolower((string) ($message['subject'] ?? $headers['Subject'] ?? ''));
+        $headerStr = static function ($value): string {
+            if (is_array($value)) {
+                return strtolower(implode(' ', array_map('strval', $value)));
+            }
+            return strtolower((string) $value);
+        };
+        $from = $headerStr($headers['From'] ?? $message['from'] ?? '');
+        $returnPath = $headerStr($headers['Return-Path'] ?? '');
+        $replyTo = $headerStr($headers['Reply-To'] ?? '');
+        $subject = $headerStr($message['subject'] ?? $headers['Subject'] ?? '');
         $body = strtolower((string) (($message['text_plain'] ?? '') . ' ' . ($message['html'] ?? '')));
         $headerBlob = strtolower((string) ($message['header_raw'] ?? ''));
 

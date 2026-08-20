@@ -24,6 +24,7 @@ final class Config
     public bool $cacheEnabled = true;
     public bool $forceFull = false;
     public bool $withLabels = false;
+    public bool $fromCache = false;
 
     public static function fromEnvironment(string $baseDir, array $cli = []): self
     {
@@ -44,6 +45,9 @@ final class Config
 
         if (!empty($cli['full'])) {
             $cfg->forceFull = true;
+        }
+        if (!empty($cli['from-cache'])) {
+            $cfg->fromCache = true;
         }
         if (!empty($cli['labels'])) {
             $cfg->withLabels = true;

@@ -57,4 +57,21 @@ final class CacheManager
             @unlink($f);
         }
     }
+
+    /** @return list<array<string,mixed>> */
+    public function loadAll(): array
+    {
+        $out = [];
+        foreach (glob($this->dir . '/message_*.json') ?: [] as $f) {
+            $json = file_get_contents($f);
+            if ($json === false) {
+                continue;
+            }
+            $data = json_decode($json, true);
+            if (is_array($data)) {
+                $out[] = $data;
+            }
+        }
+        return $out;
+    }
 }
