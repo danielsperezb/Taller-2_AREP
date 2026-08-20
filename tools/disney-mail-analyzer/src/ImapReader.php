@@ -55,18 +55,6 @@ final class ImapReader
     public function searchDisneyCandidates($inbox, int $daysBack, int $max): array
     {
         $since = date('d-M-Y', strtotime("-{$daysBack} days"));
-        $criteriaSets = [
-            'SINCE "' . $since . '" FROM "disney"',
-            'SINCE "' . $since . '" FROM "disneyplus"',
-            'SINCE "' . $since . '" FROM "disneyaccount"',
-            'SINCE "' . $since . '" FROM "thewaltdisneycompany"',
-            'SINCE "' . $since . '" FROM "bamgrid"',
-            'SINCE "' . $since . '" SUBJECT "Disney"',
-            'SINCE "' . $since . '" SUBJECT "MyDisney"',
-            'SINCE "' . $since . '" SUBJECT "Disney+"',
-            'SINCE "' . $since . '" TEXT "disneyplus"',
-            'SINCE "' . $since . '" TEXT "mydisney"',
-        ];
 
         $knownSenders = [
             'Member.Services@disneyaccount.com',
@@ -74,20 +62,32 @@ final class ImapReader
             'disneyplus@trx.mail2.disneyplus.com',
             'disneyplus@mail2.disneyplus.com',
         ];
-        foreach ($knownSenders as $sender) {
-            $criteriaSets[] = 'SINCE "' . $since . '" FROM "' . $sender . '"';
+
+        // Una sola búsqueda OR encadenada (mucho más rápida en Gmail)
+        $fromClause = 'FROM "' . $knownSenders[0] . '"';
+        for ($i = 1; $i < count($knownSenders); $i++) {
+            $fromClause = 'OR ' . $fromClause . ' FROM "' . $knownSenders[$i] . '"';
         }
+        $criteria = 'SINCE "' . $since . '" ' . $fromClause;
 
         $msgNos = [];
-        foreach ($criteriaSets as $criteria) {
-            $found = @imap_search($inbox, $criteria, SE_UID);
-            // Prefer message numbers for fetch APIs consistency: use without SE_UID
-            $foundNums = @imap_search($inbox, $criteria);
-            if ($foundNums === false) {
-                continue;
-            }
+        $foundNums = @imap_search($inbox, $criteria);
+        if (is_array($foundNums)) {
             foreach ($foundNums as $n) {
                 $msgNos[(int) $n] = (int) $n;
+            }
+        }
+
+        // Fallback individual si el OR falla en el servidor
+        if ($msgNos === []) {
+            foreach ($knownSenders as $sender) {
+                $found = @imap_search($inbox, 'SINCE "' . $since . '" FROM "' . $sender . '"');
+                if (!is_array($found)) {
+                    continue;
+                }
+                foreach ($found as $n) {
+                    $msgNos[(int) $n] = (int) $n;
+                }
             }
         }
 
@@ -96,7 +96,29 @@ final class ImapReader
         if (count($list) > $max) {
             $list = array_slice($list, 0, $max);
         }
+
+        $this->logger->info('Candidatos IMAP Disney (remitentes conocidos): ' . count($list));
         return $list;
+    }
+
+    /**
+     * Prefiltro rápido solo con overview (sin body).
+     */
+    public function looksLikeDisneyOverview(string $from, string $subject): bool
+    {
+        $blob = strtolower($from . ' ' . $subject);
+        foreach ([
+            'disney', 'mydisney', 'disneyplus', 'disneyaccount', 'bamgrid',
+            'member.services@disneyaccount.com',
+            'disneyplus@mail.disneyplus.com',
+            'disneyplus@trx.mail2.disneyplus.com',
+            'disneyplus@mail2.disneyplus.com',
+        ] as $needle) {
+            if (str_contains($blob, $needle)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

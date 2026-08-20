@@ -32,6 +32,7 @@ final class ReportGenerator
         $this->writeJson($out . '/features.json', $analysis['discriminative'] ?? []);
         $this->writeJson($out . '/outliers.json', $analysis['cluster']['outliers'] ?? []);
         $this->writeJson($out . '/ai_analysis_input.json', $analysis['ai_input'] ?? []);
+        $this->writeJson($out . '/identifiers.json', $analysis['inventory'] ?? []);
 
         file_put_contents($out . '/disney-analysis.txt', $this->buildTxt($analysis));
         file_put_contents($out . '/disney-analysis.html', $this->buildHtml($analysis));
@@ -102,6 +103,15 @@ final class ReportGenerator
         $lines[] = 'Strong classifier candidates: ' . count($a['discriminative']['candidates'] ?? []);
         foreach (array_slice($a['discriminative']['candidates'] ?? [], 0, 5) as $i => $cand) {
             $lines[] = ($i + 1) . '. ' . $cand['field'] . ' — Score ' . $cand['discriminative_score'];
+        }
+        $lines[] = '';
+        $inv = $a['inventory'] ?? [];
+        $lines[] = 'Identificadores (muestra profunda):';
+        $lines[] = '  Asuntos distintos: ' . ($inv['unique_subjects'] ?? 0);
+        $lines[] = '  SRC distintos: ' . ($inv['unique_src'] ?? 0);
+        $lines[] = '  Con OTP: ' . ($inv['with_otp'] ?? 0) . ' (' . ($inv['otp_rate_pct'] ?? 0) . '%)';
+        foreach ($inv['candidate_identifiers'] ?? [] as $id) {
+            $lines[] = '  - ' . ($id['field'] ?? '') . ': ' . ($id['why'] ?? '');
         }
         $lines[] = '';
         foreach (array_merge($a['timeline']['warnings'] ?? [], $a['confounders']['warnings'] ?? []) as $w) {
@@ -212,6 +222,29 @@ final class ReportGenerator
                 . '<div>' . $months . '</div></div>';
         }
 
+        $inventoryHtml = '<p>Muestra: ' . $e($a['inventory']['sample_size'] ?? 0)
+            . ' · OTP detectado en ' . $e($a['inventory']['with_otp'] ?? 0)
+            . ' (' . $e($a['inventory']['otp_rate_pct'] ?? 0) . '%)</p>';
+        $inventoryHtml .= '<h3>Candidatos a identificador</h3><ul>';
+        foreach ($a['inventory']['candidate_identifiers'] ?? [] as $id) {
+            $inventoryHtml .= '<li><code>' . $e($id['field'] ?? '') . '</code> — ' . $e($id['why'] ?? '') . '</li>';
+        }
+        $inventoryHtml .= '</ul><h3>Asuntos</h3><ul>';
+        foreach (array_slice($a['inventory']['subjects'] ?? [], 0, 20, true) as $subj => $cnt) {
+            $inventoryHtml .= '<li>' . $e($subj) . ' — ' . $e($cnt) . '</li>';
+        }
+        $inventoryHtml .= '</ul><h3>SRC</h3><ul>';
+        foreach ($a['inventory']['src_values'] ?? [] as $sv => $cnt) {
+            $inventoryHtml .= '<li><code>' . $e($sv) . '</code> — ' . $e($cnt) . '</li>';
+        }
+        $inventoryHtml .= '</ul><h3>Headers X-*</h3><ul>';
+        foreach (array_slice($a['inventory']['x_headers'] ?? [], 0, 25) as $xh) {
+            $vals = implode(', ', array_map(static fn ($k, $v) => $k . '=' . $v, array_keys($xh['values'] ?? []), $xh['values'] ?? []));
+            $inventoryHtml .= '<li><code>' . $e($xh['name'] ?? '') . '</code> unique=' . $e($xh['unique_values'] ?? 0)
+                . ' coverage=' . $e($xh['coverage'] ?? 0) . ' · ' . $e($vals) . '</li>';
+        }
+        $inventoryHtml .= '</ul>';
+
         $conclusion = nl2br($e($a['simple_conclusion'] ?? ''));
 
         return <<<HTML
@@ -243,6 +276,7 @@ code{background:#0c1820;padding:.1rem .35rem;border-radius:6px}.warn{color:var(-
 </header>
 <main>
   <section><h2>Estado IMAP</h2>{$imap}</section>
+  <section><h2>Inventario de identificadores</h2>{$inventoryHtml}</section>
   <section><h2>Candidatos a clasificación</h2>{$cands}</section>
   <section><h2>Advertencias (timeline / confounders)</h2>{$warns}</section>
   <section><h2>Timeline por cluster</h2>{$timeline}</section>

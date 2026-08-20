@@ -70,12 +70,20 @@ final class AnalysisPipeline
 
                 $known = $this->config->forceFull ? [] : array_fill_keys($store->knownUids($account['id']), true);
                 $processed = 0;
+                $skipped = 0;
+                $totalCandidates = count($msgNos);
 
-                foreach (array_chunk($msgNos, $this->config->batchSize) as $batch) {
+                foreach (array_chunk($msgNos, $this->config->batchSize) as $batchIdx => $batch) {
                     foreach ($batch as $msgNo) {
                         try {
                             $meta = $imap->fetchMessageMeta($inbox, $msgNo, $account['id'], $account['folder']);
                             if ($meta === null) {
+                                continue;
+                            }
+
+                            // Prefiltro barato: no bajar MIME de no-Disney
+                            if (!$imap->looksLikeDisneyOverview((string) $meta['from'], (string) $meta['subject'])) {
+                                $skipped++;
                                 continue;
                             }
 
@@ -94,15 +102,45 @@ final class AnalysisPipeline
                                 continue;
                             }
 
-                            // Skip already in sqlite only if incremental and we still want recluster - still need payload
-                            // So we always rebuild from cache or fetch; sqlite known just informational
-
                             $parsedHeaders = $headersParser->parse((string) $meta['header_raw']);
+
+                            // Segunda criba solo con headers
+                            $headerProbe = [
+                                'headers' => $parsedHeaders['headers'],
+                                'from' => $meta['from'],
+                                'subject' => $meta['subject'],
+                                'header_raw' => $meta['header_raw'],
+                                'text_plain' => '',
+                                'html' => '',
+                                'urls' => [],
+                            ];
+                            $early = $detector->detect($headerProbe);
+                            if (!$early['is_disney']) {
+                                $skipped++;
+                                continue;
+                            }
+
+                            // Profundidad: parse IMAP MIME + parseRaw como complemento HTML/texto
                             $mime = $mimeParser->parse($inbox, $msgNo, $meta['structure'], $imap);
+                            $bodyRaw = $imap->fetchBodyPeek($inbox, $msgNo);
+                            $rawMessage = (string) $meta['header_raw'] . "\r\n" . $bodyRaw;
+                            $mimeRaw = $mimeParser->parseRaw($rawMessage);
+                            if (($mime['html'] ?? '') === '' && ($mimeRaw['html'] ?? '') !== '') {
+                                $mime['html'] = $mimeRaw['html'];
+                            }
+                            if (($mime['text_plain'] ?? '') === '' && ($mimeRaw['text_plain'] ?? '') !== '') {
+                                $mime['text_plain'] = $mimeRaw['text_plain'];
+                            }
                             $html = (string) ($mime['html'] ?? '');
                             $text = (string) ($mime['text_plain'] ?? '');
                             if ($text === '' && $html !== '') {
                                 $text = $htmlAnalyzer->htmlToText($html);
+                            }
+                            if ($html === '' && $text !== '' && str_contains(strtolower($text), '<html')) {
+                                $html = $text;
+                                $text = $htmlAnalyzer->htmlToText($html);
+                                $mime['html'] = $html;
+                                $mime['text_plain'] = $text;
                             }
 
                             $htmlAnalysis = $htmlAnalyzer->analyze($html);
@@ -128,16 +166,17 @@ final class AnalysisPipeline
                             $det = $detector->detect($message);
                             $message['detection'] = $det;
                             if (!$det['is_disney']) {
+                                $skipped++;
                                 continue;
                             }
 
-                            // Quick known-sender boost already in detector; also accept known From even without body yet
                             $message['features'] = $features->extract($message);
                             $message['fingerprints'] = $fingerprints->generate($message['features'], $message);
+                            $norm = new Normalizer();
                             $message['normalized'] = [
-                                'subject' => (new Normalizer())->normalizeText((string) $message['subject']),
-                                'text' => (new Normalizer())->normalizeText($text),
-                                'html' => (new Normalizer())->normalizeText(mb_substr($html, 0, 5000)),
+                                'subject' => $norm->normalizeText((string) $message['subject']),
+                                'text' => $norm->normalizeText($text),
+                                'html' => $norm->normalizeText(mb_substr($html, 0, 5000)),
                             ];
 
                             if ($this->config->saveRaw) {
@@ -149,9 +188,13 @@ final class AnalysisPipeline
 
                             $cache->put($cacheKey, $this->cacheable($message));
                             $store->upsertMessage($message);
-                            $messages[] = $message;
+                            $messages[] = $this->slimForCluster($message);
                             $status['disney']++;
                             $processed++;
+
+                            if (($processed % 25) === 0) {
+                                $this->logger->info("{$account['id']}: progreso disney={$status['disney']} skipped={$skipped} / candidatos={$totalCandidates}");
+                            }
                         } catch (\Throwable $e) {
                             $this->logger->error("Error procesando {$account['id']} msg={$msgNo}: " . $e->getMessage());
                         }
@@ -160,7 +203,7 @@ final class AnalysisPipeline
 
                 $imap->close($inbox);
                 $status['ok'] = true;
-                $this->logger->info("{$account['id']}: disney={$status['disney']} processed_batch={$processed}");
+                $this->logger->info("{$account['id']}: disney={$status['disney']} processed={$processed} skipped={$skipped}");
             } catch (\Throwable $e) {
                 $status['error'] = $e->getMessage();
                 $this->logger->error("Cuenta {$account['id']} falló: " . $e->getMessage());
@@ -242,6 +285,7 @@ final class AnalysisPipeline
 
         $timeline = (new TimelineAnalyzer())->analyze($messages, $cluster);
         $confounders = (new ConfounderAnalyzer())->analyze($messages, $cluster, $disc);
+        $inventory = (new IdentifierInventory())->build($messages);
 
         $labels = [];
         if ($this->config->withLabels && is_file($this->config->labelsPath)) {
@@ -262,6 +306,17 @@ final class AnalysisPipeline
 
         $simple = $this->buildSimpleConclusion($totals, $cluster, $disc, $timeline, $confounders, $labelResult);
         $aiInput = $this->buildAiInput($totals, $cluster, $disc, $timeline, $confounders, $messages);
+        $aiInput['inventory'] = [
+            'sample_size' => $inventory['sample_size'] ?? 0,
+            'with_otp' => $inventory['with_otp'] ?? 0,
+            'otp_rate_pct' => $inventory['otp_rate_pct'] ?? 0,
+            'unique_subjects' => $inventory['unique_subjects'] ?? 0,
+            'unique_src' => $inventory['unique_src'] ?? 0,
+            'src_values' => $inventory['src_values'] ?? [],
+            'subjects' => $inventory['subjects'] ?? [],
+            'candidate_identifiers' => $inventory['candidate_identifiers'] ?? [],
+            'x_header_names' => array_map(static fn ($r) => $r['name'] ?? '', $inventory['x_headers'] ?? []),
+        ];
         $aiConclusion = $this->buildAiConclusion($simple, $cluster, $disc, $timeline, $confounders);
 
         $elapsed = round(microtime(true) - $started, 2);
@@ -274,6 +329,7 @@ final class AnalysisPipeline
             'discriminative' => $disc,
             'timeline' => $timeline,
             'confounders' => $confounders,
+            'inventory' => $inventory,
             'labels' => $labelResult,
             'simple_conclusion' => $simple,
             'ai_input' => $aiInput,
@@ -290,15 +346,43 @@ final class AnalysisPipeline
     }
 
     /** @param array<string,mixed> $message @return array<string,mixed> */
+    private function slimForCluster(array $message): array
+    {
+        return [
+            'account_id' => $message['account_id'] ?? null,
+            'uid' => $message['uid'] ?? null,
+            'msg_number' => $message['msg_number'] ?? null,
+            'folder' => $message['folder'] ?? null,
+            'date' => $message['date'] ?? null,
+            'internal_date' => $message['internal_date'] ?? null,
+            'subject' => $message['subject'] ?? null,
+            'from' => $message['from'] ?? null,
+            'to' => $message['to'] ?? null,
+            'message_id' => $message['message_id'] ?? null,
+            'size' => $message['size'] ?? null,
+            'otp' => $message['otp'] ?? null,
+            'otp_masked' => $message['otp_masked'] ?? null,
+            'otp_context' => $message['otp_context'] ?? null,
+            'src_value' => $message['src_value'] ?? null,
+            'headers' => $message['headers'] ?? [],
+            'features' => $message['features'] ?? [],
+            'fingerprints' => $message['fingerprints'] ?? [],
+            'detection' => $message['detection'] ?? [],
+            'urls' => array_map(static function ($u) {
+                return [
+                    'host' => $u['host'] ?? null,
+                    'path' => $u['path'] ?? null,
+                    'params' => $u['params'] ?? [],
+                    'category' => $u['category'] ?? null,
+                ];
+            }, array_slice($message['urls'] ?? [], 0, 40)),
+        ];
+    }
+
+    /** @param array<string,mixed> $message @return array<string,mixed> */
     private function cacheable(array $message): array
     {
-        $copy = $message;
-        unset($copy['raw_eml']);
-        // Keep html for re-analysis quality but cap
-        if (isset($copy['html']) && strlen((string) $copy['html']) > 200000) {
-            $copy['html'] = mb_substr((string) $copy['html'], 0, 200000);
-        }
-        return $copy;
+        return $this->slimForCluster($message);
     }
 
     private function buildSimpleConclusion(

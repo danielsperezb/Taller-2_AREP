@@ -253,10 +253,23 @@ final class MimeParser
         }
 
         $section = $prefix === '' ? '1' : $prefix;
-        $raw = $reader->fetchBodyPeek($inbox, $msgNo, $section);
-        $decoded = $this->decodeTransfer($raw, $encodingName);
-        if (str_starts_with($type, 'text/')) {
-            $decoded = $this->convertCharset($decoded, (string) $charset);
+
+        // No descargar cuerpos binarios (imágenes/adjuntos): solo metadatos
+        $isBinary = str_starts_with($type, 'image/')
+            || str_starts_with($type, 'audio/')
+            || str_starts_with($type, 'video/')
+            || str_starts_with($type, 'application/')
+            || (($node['disposition'] ?? '') === 'attachment');
+
+        $decoded = '';
+        $rawLen = (int) ($structure->bytes ?? 0);
+        if (!$isBinary) {
+            $raw = $reader->fetchBodyPeek($inbox, $msgNo, $section);
+            $decoded = $this->decodeTransfer($raw, $encodingName);
+            if (str_starts_with($type, 'text/')) {
+                $decoded = $this->convertCharset($decoded, (string) $charset);
+            }
+            $rawLen = strlen($decoded);
         }
 
         $partInfo = [
@@ -264,20 +277,23 @@ final class MimeParser
             'encoding' => $encodingName,
             'charset' => $charset,
             'section' => $section,
-            'size' => strlen($decoded),
+            'size' => $rawLen,
             'content_id' => $node['id'],
             'disposition' => $node['disposition'],
             'filename' => $dparams['filename'] ?? $params['name'] ?? null,
+            'body_skipped' => $isBinary,
         ];
         $result['parts'][] = $partInfo;
         $result['content_types'][] = $type;
         $result['encodings'][] = $encodingName;
         $result['mime_tree'][] = $node;
 
-        if ($type === 'text/html') {
-            $result['html'] .= $decoded;
-        } elseif ($type === 'text/plain') {
-            $result['text_plain'] .= $decoded;
+        if (!$isBinary) {
+            if ($type === 'text/html') {
+                $result['html'] .= $decoded;
+            } elseif ($type === 'text/plain') {
+                $result['text_plain'] .= $decoded;
+            }
         } elseif (str_starts_with($type, 'image/')) {
             $result['inline_images'][] = $partInfo;
         } elseif (($node['disposition'] ?? '') === 'attachment') {
