@@ -1,8 +1,10 @@
 # Disney Mail Analyzer (diagnóstico aislado)
 
-Herramienta **solo lectura** para analizar correos Disney/MyDisney en dos cuentas IMAP, agrupar familias técnicas y medir features discriminativas.
+Herramienta de diagnóstico para analizar correos Disney/MyDisney en dos cuentas IMAP, agrupar familias técnicas y medir features discriminativas.
 
-No modifica el sistema de producción del repositorio. No marca correos como leídos (`FT_PEEK` + `OP_READONLY`).
+El **analizador** (`analyze.php`) es **solo lectura**: no marca correos como leídos (`FT_PEEK` + `OP_READONLY`).
+
+El **borrado** es un CLI aparte (`delete.php`) con dry-run por defecto y confirmación obligatoria.
 
 ## Requisitos
 
@@ -24,7 +26,7 @@ Variables principales:
 - `SAVE_RAW=false`
 - `DEBUG_FULL_VALUES=false`
 
-## Ejecución
+## Ejecución (análisis, solo lectura)
 
 ```bash
 cd tools/disney-mail-analyzer
@@ -35,6 +37,28 @@ php analyze.php --save-raw
 php analyze.php --days=365
 php analyze.php --max=5000
 ```
+
+## Borrar correos (IMAP write)
+
+Por defecto **no borra nada** (dry-run). Solo muestra From/Subject/Date de los UIDs.
+
+```bash
+# Vista previa
+php delete.php --account=imap1 --uids=17534,17538
+
+# Borrado real → mueve a papelera (Gmail Trash)
+php delete.php --account=imap1 --uids=17534,17538 --confirm=DELETE
+
+# Alternativa: marcar \Deleted + expunge en la carpeta actual
+php delete.php --account=imap1 --uids=17534 --mode=expunge --confirm=DELETE
+```
+
+Reglas de seguridad:
+
+- Máximo 100 UIDs por ejecución
+- Sin `--confirm=DELETE` no modifica el buzón
+- `mode=trash` (default) mueve a `[Gmail]/Trash` / Trash detectada
+- El analizador no usa esta ruta de escritura
 
 ## Reportes
 

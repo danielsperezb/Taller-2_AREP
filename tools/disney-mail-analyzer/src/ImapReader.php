@@ -5,8 +5,9 @@ declare(strict_types=1);
 namespace DisneyMailAnalyzer;
 
 /**
- * Cliente IMAP SOLO LECTURA.
+ * Cliente IMAP SOLO LECTURA (analyze.php).
  * Usa FT_PEEK; nunca marca leído, mueve, elimina ni modifica flags.
+ * Para borrar correos usar ImapWriter + delete.php.
  */
 final class ImapReader
 {

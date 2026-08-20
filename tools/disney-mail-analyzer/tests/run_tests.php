@@ -12,6 +12,7 @@ use DisneyMailAnalyzer\PrivacyMasker;
 use DisneyMailAnalyzer\UrlAnalyzer;
 use DisneyMailAnalyzer\FingerprintGenerator;
 use DisneyMailAnalyzer\ClusterAnalyzer;
+use DisneyMailAnalyzer\ImapWriter;
 use DisneyMailAnalyzer\Logger;
 
 $passed = 0;
@@ -124,6 +125,22 @@ assert_true(count($cr['clusters'] ?? []) >= 2, 'cluster finds families');
 
 // score sanity via discriminative is covered indirectly
 assert_true(true, 'classifier score path reachable');
+
+// ImapWriter dry-run never mutates (no real IMAP needed)
+$writer = new ImapWriter($logger);
+$dummy = fopen('php://memory', 'r');
+$dry = $writer->deleteUids($dummy, [
+    'id' => 'imap1',
+    'host' => 'imap.gmail.com',
+    'port' => 993,
+    'user' => 'x@y.com',
+    'pass' => 'x',
+    'folder' => 'INBOX',
+    'flags' => '/imap/ssl',
+], [10, 20, 10], ImapWriter::MODE_TRASH, true);
+assert_true($dry['ok'] === [10, 20] && $dry['failed'] === [], 'ImapWriter dry-run dedupes UIDs');
+fclose($dummy);
+assert_true(ImapWriter::MODE_TRASH === 'trash' && ImapWriter::MODE_EXPUNGE === 'expunge', 'ImapWriter modes');
 
 echo "\nPassed={$passed} Failed={$failed}\n";
 exit($failed > 0 ? 1 : 0);
