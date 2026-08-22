@@ -1,0 +1,10 @@
+.env
+.output/
+cache/
+*.sqlite
+*.eml
+alias-routing-diagnosis/
+output/alias-routing-diagnosis/
+composer.lock
+vendor/
+labels.local.json

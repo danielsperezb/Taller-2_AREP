@@ -1,0 +1,5 @@
+{
+  "imap1:12345": "login",
+  "imap1:12346": "password_reset",
+  "imap2:88771": "login"
+}
