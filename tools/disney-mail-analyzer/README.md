@@ -21,6 +21,7 @@ Variables principales:
 
 - `IMAP1_HOST`, `IMAP1_PORT`, `IMAP1_USER`, `IMAP1_PASS`, `IMAP1_FOLDER`
 - `IMAP2_HOST`, `IMAP2_PORT`, `IMAP2_USER`, `IMAP2_PASS`, `IMAP2_FOLDER`
+- `IMAP3_*` (opcional, buzones extra para diagnóstico)
 - `DAYS_BACK=180`
 - `MAX_MESSAGES_PER_ACCOUNT=5000`
 - `SAVE_RAW=false`

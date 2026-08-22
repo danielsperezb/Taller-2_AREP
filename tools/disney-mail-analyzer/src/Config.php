@@ -62,7 +62,7 @@ final class Config
             $cfg->maxMessagesPerAccount = max(1, (int) $cli['max']);
         }
 
-        foreach ([1, 2] as $n) {
+        foreach ([1, 2, 3] as $n) {
             $user = getenv("IMAP{$n}_USER") ?: '';
             $pass = getenv("IMAP{$n}_PASS") ?: '';
             if ($user === '' || $pass === '') {
